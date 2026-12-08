@@ -1,8 +1,20 @@
+import { automationVolumeAt, nextAutomationBoundary, sortMarkers, validateAutomation } from './trackAutomation'
+import type { TrackAutomation } from './types'
+
 export type FadeDirection = 'in' | 'out' | null
 
 type AudioEntry = {
   element: HTMLAudioElement
   gain: GainNode
+  automation?: TrackAutomation
+  automationKey: string | null
+  manualUntil: number | null
+  previousTime: number
+  passes: Map<string, number>
+  internalSeek: boolean
+  wholeTrackLoop: boolean
+  buffering: boolean
+  dispose: () => void
 }
 
 type VolumeTransition = {
@@ -19,6 +31,8 @@ export class AudioEngine {
   private entries = new Map<string, AudioEntry>()
   private masterVolume = 1
   private transitions = new WeakMap<AudioParam, VolumeTransition>()
+  private automationTimer?: ReturnType<typeof setInterval>
+  onPlaybackError?: (cause: unknown) => void
 
   private ensureContext() {
     if (!this.context) {
@@ -40,7 +54,32 @@ export class AudioEngine {
       gain.gain.value = volume / 100
       gain.connect(this.masterGain!)
       context.createMediaElementSource(element).connect(gain)
-      this.entries.set(id, { element, gain })
+      const entry: AudioEntry = {
+        element, gain, automationKey: null, manualUntil: null, previousTime: 0,
+        passes: new Map(), internalSeek: false, wholeTrackLoop: false, buffering: false, dispose: () => {},
+      }
+      const events = new AbortController()
+      element.addEventListener('timeupdate', () => this.updateAutomation(entry), { signal: events.signal })
+      element.addEventListener('ended', () => this.updateAutomation(entry), { signal: events.signal })
+      element.addEventListener('seeking', () => {
+        if (!entry.internalSeek) this.resetAutomation(entry)
+      }, { signal: events.signal })
+      element.addEventListener('seeked', () => {
+        entry.internalSeek = false
+        this.syncAutomation(entry, true)
+      }, { signal: events.signal })
+      element.addEventListener('pause', () => this.holdAutomation(entry), { signal: events.signal })
+      element.addEventListener('waiting', () => {
+        entry.buffering = true
+        this.holdAutomation(entry)
+      }, { signal: events.signal })
+      element.addEventListener('playing', () => {
+        entry.buffering = false
+        this.syncAutomation(entry, true)
+        this.startAutomationTimer()
+      }, { signal: events.signal })
+      entry.dispose = () => events.abort()
+      this.entries.set(id, entry)
     } catch (error) {
       URL.revokeObjectURL(url)
       throw error
@@ -52,9 +91,12 @@ export class AudioEngine {
     if (!entry) throw new Error(`Track unavailable: ${id}`)
     const context = this.ensureContext()
     const resumed = context.state === 'running' ? Promise.resolve() : context.resume()
+    this.syncAutomation(entry, true)
     const playing = entry.element.play()
     try {
       await Promise.all([resumed, playing])
+      this.syncAutomation(entry, true)
+      this.startAutomationTimer()
     } catch (error) {
       entry.element.pause()
       throw error
@@ -62,7 +104,11 @@ export class AudioEngine {
   }
 
   pause(id: string) {
-    this.entries.get(id)?.element.pause()
+    const entry = this.entries.get(id)
+    if (!entry) return
+    entry.element.pause()
+    this.holdAutomation(entry)
+    this.stopAutomationTimerIfIdle()
   }
 
   stop(id: string) {
@@ -70,18 +116,18 @@ export class AudioEngine {
     if (!entry) return
     entry.element.pause()
     entry.element.currentTime = 0
+    this.resetAutomation(entry)
+    this.stopAutomationTimerIfIdle()
   }
 
   stopAll() {
-    for (const entry of this.entries.values()) {
-      entry.element.pause()
-      entry.element.currentTime = 0
-    }
+    for (const id of this.entries.keys()) this.stop(id)
   }
 
   setVolume(id: string, volume: number) {
     const entry = this.entries.get(id)
     if (!entry || !this.context) return
+    this.overrideAutomation(entry)
     this.transitionVolume(entry.gain.gain, volume / 100, this.context.state === 'running' ? 0.01 : 0, null)
   }
 
@@ -95,6 +141,7 @@ export class AudioEngine {
     const entry = this.entries.get(id)
     if (!entry || !this.context) return
     if (this.context.state !== 'running') await this.context.resume()
+    this.overrideAutomation(entry)
     this.toggleFade(entry.gain.gain, targetPercent / 100, seconds)
   }
 
@@ -118,6 +165,7 @@ export class AudioEngine {
   cancelFade(id: string) {
     const entry = this.entries.get(id)
     if (!entry || !this.context) return
+    this.overrideAutomation(entry)
     this.holdVolume(entry.gain.gain)
   }
 
@@ -179,13 +227,130 @@ export class AudioEngine {
 
   setLoop(id: string, loop: boolean) {
     const entry = this.entries.get(id)
-    if (entry) entry.element.loop = loop
+    if (entry) {
+      entry.wholeTrackLoop = loop
+      this.updateNativeLoop(entry)
+    }
   }
 
   seek(id: string, fraction: number) {
     const entry = this.entries.get(id)
     if (!entry || !Number.isFinite(entry.element.duration)) return
     entry.element.currentTime = entry.element.duration * fraction
+    this.resetAutomation(entry)
+  }
+
+  configureAutomation(id: string, automation: TrackAutomation) {
+    const entry = this.entries.get(id)
+    if (!entry) throw new Error(`Track unavailable: ${id}`)
+    const error = validateAutomation(automation, entry.element.duration)
+    if (error) throw new Error(error)
+    this.holdAutomation(entry)
+    entry.automation = structuredClone(automation)
+    this.updateNativeLoop(entry)
+    this.resetAutomation(entry)
+    if (!entry.element.paused) this.startAutomationTimer()
+  }
+
+  private updateNativeLoop(entry: AudioEntry) {
+    const sectionLoops = entry.automation?.enabled && entry.automation.markers.some((marker) => marker.kind === 'loop')
+    entry.element.loop = entry.wholeTrackLoop && !sectionLoops
+  }
+
+  private resetAutomation(entry: AudioEntry) {
+    entry.passes.clear()
+    entry.manualUntil = null
+    entry.automationKey = null
+    entry.previousTime = entry.element.currentTime
+    this.syncAutomation(entry, true)
+  }
+
+  private overrideAutomation(entry: AudioEntry) {
+    if (!entry.automation?.enabled) return
+    entry.manualUntil = nextAutomationBoundary(entry.automation, entry.element.currentTime)
+    entry.automationKey = null
+  }
+
+  private holdAutomation(entry: AudioEntry) {
+    if (entry.automation?.enabled && entry.automationKey !== null) {
+      this.holdVolume(entry.gain.gain)
+      entry.automationKey = null
+    }
+  }
+
+  private syncAutomation(entry: AudioEntry, force = false) {
+    const automation = entry.automation
+    if (!automation?.enabled) return
+    const time = entry.element.currentTime
+    if (entry.manualUntil !== null && time < entry.manualUntil) return
+    entry.manualUntil = null
+    const state = automationVolumeAt(automation, time)
+    if (!force && state.key === entry.automationKey) return
+    const playing = !entry.element.paused && !entry.element.ended && !entry.element.seeking && !entry.internalSeek && !entry.buffering
+    this.transitionVolume(entry.gain.gain, state.volume / 100, 0, null)
+    if (playing && state.end > time) {
+      const direction = state.target > state.volume ? 'in' : 'out'
+      this.transitionVolume(entry.gain.gain, state.target / 100, state.end - time, direction)
+    }
+    entry.automationKey = state.key
+  }
+
+  private updateAutomation(entry: AudioEntry) {
+    if (!entry.automation?.enabled || entry.element.seeking || entry.internalSeek || entry.buffering) return
+    const element = entry.element
+    if (element.paused && !element.ended) return
+    const time = element.currentTime
+    if (time < entry.previousTime) this.resetAutomation(entry)
+    const loop = sortMarkers(entry.automation.markers).find((marker) =>
+      marker.kind === 'loop' && entry.previousTime < marker.end && time >= marker.end)
+    if (loop?.kind === 'loop') {
+      const pass = entry.passes.get(loop.id) ?? 1
+      if (loop.passes === null || pass < loop.passes) {
+        entry.passes.set(loop.id, pass + 1)
+        this.restartAt(entry, loop.start)
+        return
+      }
+    }
+    if (element.ended && entry.wholeTrackLoop) {
+      entry.passes.clear()
+      this.restartAt(entry, 0)
+      return
+    }
+    entry.previousTime = time
+    this.syncAutomation(entry)
+    if (element.ended) {
+      this.holdAutomation(entry)
+      this.stopAutomationTimerIfIdle()
+    }
+  }
+
+  private restartAt(entry: AudioEntry, time: number) {
+    const ended = entry.element.ended
+    entry.internalSeek = true
+    entry.element.currentTime = time
+    entry.previousTime = time
+    entry.manualUntil = null
+    this.syncAutomation(entry, true)
+    if (ended) {
+      void entry.element.play().catch((cause: unknown) => {
+        console.error('Unable to continue the loop.', cause)
+        this.onPlaybackError?.(cause)
+      })
+    }
+  }
+
+  private startAutomationTimer() {
+    if (this.automationTimer !== undefined || !Array.from(this.entries.values()).some((entry) => entry.automation?.enabled && !entry.element.paused)) return
+    this.automationTimer = setInterval(() => {
+      for (const entry of this.entries.values()) this.updateAutomation(entry)
+      this.stopAutomationTimerIfIdle()
+    }, 25)
+  }
+
+  private stopAutomationTimerIfIdle() {
+    if (Array.from(this.entries.values()).some((entry) => entry.automation?.enabled && !entry.element.paused && !entry.element.ended)) return
+    clearInterval(this.automationTimer)
+    this.automationTimer = undefined
   }
 
   getEntry(id: string) {
@@ -193,7 +358,10 @@ export class AudioEngine {
   }
 
   unregisterSet() {
+    clearInterval(this.automationTimer)
+    this.automationTimer = undefined
     for (const entry of this.entries.values()) {
+      entry.dispose()
       entry.element.pause()
       URL.revokeObjectURL(entry.element.src)
     }

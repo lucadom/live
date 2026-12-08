@@ -7,16 +7,55 @@ PWA for preparing live audio sets and playing multiple MP3s and other audio file
 - Saved sets and temporary sessions
 - Multiple audio file import
 - Drag-and-drop track reordering
-- Play, pause, stop, progress bar, and loop for each track
+- Play, pause, stop, progress bar, and marker-based loops for each track
 - Fade in and fade out for each track
 - Master volume and master fades
 - Independent master fade-in and fade-out durations, configurable in the set settings
+- Full-screen track settings with live playback controls and captured fade/loop markers
 - Local persistence with IndexedDB
 - PWA installation and offline caching
 
 Files are stored in the browser on your device. They are never uploaded to a server.
 To keep changes to the master settings, apply them and then press **Save set** in the mixer.
 Install the PWA using your browser's installation feature; in Safari on iPhone and iPad, use **Share → Add to Home Screen**.
+
+## Track markers
+
+Expand a track and press the gear after its fade-in button to open track settings.
+The playback, seek, volume, and fade controls stay live while you edit.
+
+Enable automation and choose an initial volume. While listening, press **Mark fade in start**,
+**Mark fade out start**, or **Mark loop start**. At the desired ending position, capture the
+matching end marker. Each fade has its own target volume and lasts exactly from its start to
+its end marker, rather than using the proportional duration of the manual fade buttons.
+You can recapture either endpoint using the playhead or fine-tune its position in seconds.
+Track settings display the full song waveform, generated locally from the saved audio without
+uploads. Click or drag on it to seek, or focus it and use the arrow keys. If decoding fails,
+an error appears and the ordinary position slider remains available.
+Use **+** and **-** to zoom around the playhead up to 32x. Move the visible-section slider
+to inspect another part without seeking, **Show playhead** to recenter, or **Fit song** to
+restore the full track. Marker lanes zoom with the waveform; seeking uses 0.001-second steps.
+The timeline shows color-coded fade and loop regions and a moving playhead. In the mixer,
+markers appear only when the volume controls are expanded. Settings show draft edits and pending start markers immediately.
+Select a region to seek to its start, or expand **Marker details** for color-coded cards
+with each marker's name, interval, and target volume or loop count. Select the start or end
+time to seek directly to that endpoint.
+Graph regions, detail cards, and marker editors share numbered labels such as
+**Fade in 1**, **Fade out 1**, and **Loop 1**, with matching colors. Use the timestamps to
+locate even a very short region; the zoomed view follows it if it is outside the visible section.
+
+Each loop has an independent total pass count or an **Infinite loop** option. For example,
+3 passes plays the section three times in total. Volume markers run again on each pass.
+Fade sections cannot overlap other fades; loop sections cannot overlap other loops.
+An infinite section prevents later markers from being reached unless you seek past it.
+Section loops use media seeking and are not guaranteed to be gapless; browser background
+throttling can also delay marker boundaries.
+
+Press **Apply track settings** to preview your changes. Return to the mixer and press
+**Save set** to persist them. Existing saved sets are migrated with automation disabled.
+Pausing preserves position and loop counts; Stop resets them and restores the initial volume.
+Seeking restores the configured volume at the new position and resets loop counts.
+Manual volume and fade controls override automation until the next marker boundary.
 
 ## Local development
 

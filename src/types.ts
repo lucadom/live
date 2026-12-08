@@ -1,3 +1,27 @@
+export type FadeMarker = {
+  id: string
+  kind: 'fade-in' | 'fade-out'
+  start: number
+  end: number
+  targetVolume: number
+}
+
+export type LoopMarker = {
+  id: string
+  kind: 'loop'
+  start: number
+  end: number
+  passes: number | null
+}
+
+export type TrackMarker = FadeMarker | LoopMarker
+
+export type TrackAutomation = {
+  enabled: boolean
+  initialVolume: number
+  markers: TrackMarker[]
+}
+
 export type TrackSettings = {
   id: string
   fileId: string
@@ -6,6 +30,7 @@ export type TrackSettings = {
   loop: boolean
   fadeDownDuration: number
   fadeUpDuration: number
+  automation: TrackAutomation
 }
 
 export type LiveSet = {

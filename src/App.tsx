@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { AudioEngine, type FadeDirection } from './audioEngine'
 import { db, deleteSet, saveSet } from './db'
 import { MixerHeader } from './components/MixerHeader'
@@ -6,6 +6,9 @@ import { MasterPanel } from './components/MasterPanel'
 import { MasterSettings } from './components/MasterSettings'
 import { TrackChannel } from './components/TrackChannel'
 import { ConfirmDialog } from './components/ConfirmDialog'
+import { TrackSettingsPage } from './components/TrackSettingsPage'
+import type { PendingTimelineMarker } from './components/TrackTimeline'
+import { createAutomation } from './trackAutomation'
 import { reorderTracks } from './trackOrder'
 import { useTrackDrag } from './useTrackDrag'
 import type { LiveSet, TrackSettings } from './types'
@@ -17,7 +20,8 @@ function makeId() {
 }
 
 export default function App() {
-  const [view, setView] = useState<'home' | 'mixer' | 'settings'>('home')
+  const [view, setView] = useState<'home' | 'mixer' | 'settings' | 'track-settings'>('home')
+  const [settingsTrackId, setSettingsTrackId] = useState<string | null>(null)
   const [sets, setSets] = useState<LiveSet[]>([])
   const [activeSet, setActiveSet] = useState<LiveSet | null>(null)
   const [newSetName, setNewSetName] = useState('')
@@ -37,6 +41,14 @@ export default function App() {
   useEffect(() => {
     db.sets.orderBy('updatedAt').reverse().toArray().then(setSets)
   }, [view])
+
+  useEffect(() => {
+    engine.onPlaybackError = (cause) => {
+      console.error('Unable to continue track playback.', cause)
+      setError('Unable to continue track playback. Please press Play to retry.')
+    }
+    return () => { engine.onPlaybackError = undefined }
+  }, [])
 
   useEffect(() => {
     if (!activeSetId) return
@@ -90,6 +102,7 @@ export default function App() {
       if (stored) {
         engine.register(track.id, stored.blob, track.volume)
         engine.setLoop(track.id, track.loop)
+        engine.configureAutomation(track.id, track.automation)
       }
     }
   }
@@ -166,6 +179,7 @@ export default function App() {
           loop: false,
           fadeDownDuration: 3,
           fadeUpDuration: 3,
+          automation: createAutomation(100),
         }
         try {
           engine.register(track.id, blob)
@@ -274,6 +288,48 @@ export default function App() {
     setSets((value) => value.filter((item) => item.id !== set.id))
   }
 
+  function renderTrack(track: TrackSettings, index: number, settingsView = false, pendingMarker?: PendingTimelineMarker | null, markerActions?: ReactNode) {
+    return (
+      <TrackChannel
+        key={track.id}
+        track={track}
+        index={index}
+        playing={Boolean(playing[track.id])}
+        paused={Boolean(paused[track.id])}
+        progress={progress[track.id] ?? 0}
+        duration={duration[track.id] ?? 0}
+        currentTime={currentTime[track.id] ?? 0}
+        dragging={drag?.trackId === track.id}
+        dropTarget={drag?.targetId === track.id && drag.trackId !== track.id}
+        fade={fades.setId === activeSet?.id ? fades.tracks[track.id] ?? null : null}
+        onPointerDown={(event) => start(track.id, event)}
+        onPointerMove={move}
+        onPointerUp={end}
+        onPointerCancel={cancel}
+        onMove={(direction) => moveTrack(track.id, direction)}
+        onPlay={() => playTrack(track)}
+        onPause={() => pauseTrack(track)}
+        onStop={() => stopTrack(track)}
+        onSeek={(fraction) => engine.seek(track.id, fraction)}
+        onVolume={(volume) => {
+          updateTrack(track.id, { volume })
+          engine.setVolume(track.id, volume)
+        }}
+        onFade={(target, seconds) => {
+          void engine.fade(track.id, target, seconds).catch((cause) => reportError('Unable to start the fade.', cause))
+        }}
+        onRemove={() => setRemoval({ type: 'track', track })}
+        onSettings={() => {
+          setSettingsTrackId(track.id)
+          setView('track-settings')
+        }}
+        settingsView={settingsView}
+        pendingMarker={pendingMarker}
+        markerActions={markerActions}
+      />
+    )
+  }
+
   const confirmation = removal && (
     <ConfirmDialog
       title={removal.type === 'track' ? 'Remove track?' : 'Delete live set?'}
@@ -341,6 +397,29 @@ export default function App() {
 
   if (!activeSet) return null
 
+  if (view === 'track-settings') {
+    const index = activeSet.tracks.findIndex((track) => track.id === settingsTrackId)
+    const track = activeSet.tracks[index]
+    if (track) {
+      return (
+        <TrackSettingsPage
+          key={track.id}
+          track={track}
+          controls={(automation, pending, markerActions) => renderTrack({ ...track, automation }, index, true, pending, markerActions)}
+          currentTime={currentTime[track.id] ?? 0}
+          duration={duration[track.id] ?? 0}
+          error={error}
+          onBack={() => setView('mixer')}
+          onReadPosition={() => engine.getEntry(track.id)?.element.currentTime ?? 0}
+          onApply={(patch) => {
+            engine.configureAutomation(track.id, patch.automation)
+            updateTrack(track.id, patch)
+          }}
+        />
+      )
+    }
+  }
+
   if (view === 'settings') {
     return (
       <MasterSettings
@@ -390,42 +469,7 @@ export default function App() {
               <span>01</span>
               <strong>No tracks</strong>
             </div>
-          ) : activeSet.tracks.map((track, index) => (
-            <TrackChannel
-              key={track.id}
-              track={track}
-              index={index}
-              playing={Boolean(playing[track.id])}
-              paused={Boolean(paused[track.id])}
-              progress={progress[track.id] ?? 0}
-              duration={duration[track.id] ?? 0}
-              currentTime={currentTime[track.id] ?? 0}
-              dragging={drag?.trackId === track.id}
-              dropTarget={drag?.targetId === track.id && drag.trackId !== track.id}
-              fade={fades.setId === activeSet.id ? fades.tracks[track.id] ?? null : null}
-              onPointerDown={(event) => start(track.id, event)}
-              onPointerMove={move}
-              onPointerUp={end}
-              onPointerCancel={cancel}
-              onMove={(direction) => moveTrack(track.id, direction)}
-              onPlay={() => playTrack(track)}
-              onPause={() => pauseTrack(track)}
-              onStop={() => stopTrack(track)}
-              onSeek={(fraction) => engine.seek(track.id, fraction)}
-              onVolume={(volume) => {
-                updateTrack(track.id, { volume })
-                engine.setVolume(track.id, volume)
-              }}
-              onFade={(target, duration) => {
-                void engine.fade(track.id, target, duration).catch((cause) => reportError('Unable to start the fade.', cause))
-              }}
-              onLoop={(loop) => {
-                updateTrack(track.id, { loop })
-                engine.setLoop(track.id, loop)
-              }}
-              onRemove={() => setRemoval({ type: 'track', track })}
-            />
-          ))}
+          ) : activeSet.tracks.map((track, index) => renderTrack(track, index))}
         </div>
       </section>
 

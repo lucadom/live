@@ -46,14 +46,14 @@ class MockContext {
 }
 
 globalThis.AudioContext = MockContext
-globalThis.Audio = class {
+globalThis.Audio = class extends EventTarget {
   currentTime = 0
   duration = 100
   paused = true
   ended = false
-  constructor(src) { this.src = src }
-  pause() { this.paused = true }
-  async play() { this.paused = false }
+  constructor(src) { super(); this.src = src }
+  pause() { this.paused = true; this.dispatchEvent(new Event('pause')) }
+  async play() { this.paused = false; this.ended = false; this.dispatchEvent(new Event('playing')) }
 }
 
 test('registering audio does not wait for a suspended context, and play starts within the gesture', async (t) => {
@@ -373,4 +373,201 @@ test('fade buttons show stop only while active, with an accessible cancellation 
       assert.match(idle, /aria-pressed="false"/)
     }
   }
+})
+
+function markerEngine(t, markers, initialVolume = 20) {
+  const engine = new AudioEngine()
+  engine.register('track', new Blob())
+  engine.configureAutomation('track', { enabled: true, initialVolume, markers })
+  t.after(() => engine.unregisterSet())
+  const entry = engine.getEntry('track')
+  const context = entry.gain.gain.context
+  function advance(position, elapsed = position - entry.element.currentTime) {
+    context.currentTime += elapsed
+    entry.element.currentTime = position
+    entry.element.dispatchEvent(new Event('timeupdate'))
+    if (entry.internalSeek) entry.element.dispatchEvent(new Event('seeked'))
+  }
+  return { engine, entry, context, advance }
+}
+
+test('marker fades follow captured start/end times and initial volume independently of the UI', async (t) => {
+  const { engine, advance } = markerEngine(t, [
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+    { id: 'out', kind: 'fade-out', start: 39, end: 44, targetVolume: 40 },
+  ])
+  await engine.play('track')
+  assert.equal(engine.getSnapshot().tracks[0].volume, 20)
+  advance(4)
+  assert.equal(engine.getSnapshot().tracks[0].fade, 'in')
+  advance(5.5)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+  advance(7)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 80)
+  advance(39)
+  assert.equal(engine.getSnapshot().tracks[0].fade, 'out')
+  advance(41.5)
+  assert.ok(Math.abs(engine.getSnapshot().tracks[0].volume - 60) < 0.00001)
+  advance(44)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 40)
+})
+
+test('pause holds marker fades, resume continues them, and stop restores initial volume', async (t) => {
+  const { engine, advance, context, entry } = markerEngine(t, [
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+  ])
+  await engine.play('track')
+  advance(5.5)
+  engine.pause('track')
+  context.currentTime += 20
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+  await engine.play('track')
+  advance(7)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 80)
+  engine.stop('track')
+  assert.equal(entry.element.currentTime, 0)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 20)
+  await engine.play('track')
+  advance(5.5)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+})
+
+test('finite loop sections have independent pass counts and replay volume markers on each pass', async (t) => {
+  const { engine, entry, advance } = markerEngine(t, [
+    { id: 'intro', kind: 'loop', start: 2, end: 8, passes: 2 },
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+    { id: 'second', kind: 'loop', start: 15, end: 22, passes: 3 },
+  ])
+  await engine.play('track')
+  advance(5.5)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+  advance(8)
+  assert.equal(entry.element.currentTime, 2)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 20)
+  advance(5.5)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+  advance(8)
+  assert.equal(entry.element.currentTime, 8)
+  advance(22)
+  assert.equal(entry.element.currentTime, 15)
+  advance(22)
+  assert.equal(entry.element.currentTime, 15)
+  advance(22)
+  assert.equal(entry.element.currentTime, 22)
+  advance(23)
+  assert.equal(entry.element.currentTime, 23)
+})
+
+test('infinite loops keep repeating, and seeking beyond them allows playback to continue', async (t) => {
+  const { engine, entry, advance } = markerEngine(t, [
+    { id: 'outro', kind: 'loop', start: 15, end: 22, passes: null },
+  ])
+  await engine.play('track')
+  for (let pass = 0; pass < 8; pass += 1) {
+    advance(22)
+    assert.equal(entry.element.currentTime, 15)
+  }
+  engine.seek('track', 0.3)
+  advance(31)
+  assert.equal(entry.element.currentTime, 31)
+  engine.seek('track', 0.16)
+  advance(22)
+  assert.equal(entry.element.currentTime, 15)
+})
+
+test('seeking restores the correct fade volume and resets loop counts without mutating saved markers', async (t) => {
+  const markers = [
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+    { id: 'loop', kind: 'loop', start: 15, end: 22, passes: 2 },
+  ]
+  const { engine, entry, advance } = markerEngine(t, markers)
+  await engine.play('track')
+  advance(22)
+  advance(22)
+  assert.equal(entry.element.currentTime, 22)
+  engine.seek('track', 0.055)
+  assert.ok(Math.abs(engine.getSnapshot().tracks[0].volume - 50) < 0.00001)
+  advance(22)
+  assert.equal(entry.element.currentTime, 15)
+  assert.deepEqual(markers[1], { id: 'loop', kind: 'loop', start: 15, end: 22, passes: 2 })
+})
+
+test('manual volume changes take priority until the next automation boundary', async (t) => {
+  const { engine, advance } = markerEngine(t, [
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+  ])
+  await engine.play('track')
+  advance(5)
+  engine.setVolume('track', 30)
+  advance(6)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 30)
+  advance(7)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 80)
+})
+
+test('loops ending at the end of the file can restart playback and then finish', async (t) => {
+  const { engine, entry, advance } = markerEngine(t, [
+    { id: 'ending', kind: 'loop', start: 90, end: 100, passes: 2 },
+  ])
+  await engine.play('track')
+  entry.element.ended = true
+  entry.element.paused = true
+  advance(100)
+  assert.equal(entry.element.currentTime, 90)
+  assert.equal(entry.element.paused, false)
+  entry.element.ended = true
+  entry.element.paused = true
+  advance(100)
+  assert.equal(entry.element.currentTime, 100)
+  assert.equal(entry.element.paused, true)
+})
+
+test('marker playback runs on the engine timer without snapshots or React frames', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { engine, entry, context } = markerEngine(t, [
+    { id: 'loop', kind: 'loop', start: 15, end: 22, passes: 2 },
+  ])
+  await engine.play('track')
+  context.currentTime = 22
+  entry.element.currentTime = 22
+  t.mock.timers.tick(25)
+  assert.equal(entry.element.currentTime, 15)
+})
+
+test('buffering holds an automated fade until media playback actually resumes', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { engine, entry, context, advance } = markerEngine(t, [
+    { id: 'in', kind: 'fade-in', start: 4, end: 7, targetVolume: 80 },
+  ])
+  await engine.play('track')
+  advance(5.5)
+  entry.element.dispatchEvent(new Event('waiting'))
+  context.currentTime += 10
+  t.mock.timers.tick(100)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 50)
+  entry.element.dispatchEvent(new Event('playing'))
+  advance(7)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 80)
+})
+
+test('whole-track looping resets section counts and disabling automation preserves manual controls', async (t) => {
+  const { engine, entry, advance } = markerEngine(t, [
+    { id: 'loop', kind: 'loop', start: 15, end: 22, passes: 2 },
+  ])
+  engine.setLoop('track', true)
+  assert.equal(entry.element.loop, false)
+  await engine.play('track')
+  advance(22)
+  advance(22)
+  entry.element.ended = true
+  entry.element.paused = true
+  advance(100)
+  assert.equal(entry.element.currentTime, 0)
+  advance(22)
+  assert.equal(entry.element.currentTime, 15)
+  engine.configureAutomation('track', { enabled: false, initialVolume: 20, markers: [] })
+  assert.equal(entry.element.loop, true)
+  engine.setVolume('track', 70)
+  advance(30)
+  assert.equal(engine.getSnapshot().tracks[0].volume, 70)
 })
